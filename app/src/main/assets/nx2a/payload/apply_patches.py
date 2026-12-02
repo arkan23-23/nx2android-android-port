@@ -100,4 +100,434 @@ patch('prebuilt dotnet check', 'porter/toolchain.py', 'NX2A_PREBUILT', [
 
 # 5. run-time GLSLC shaders (Fire Emblem: Three Houses): upstream captures them by booting the game in the Mac host; here the Android host runs as a program on the connected phone (adb), as it already does for Oodle
 patch('device glslc capture', 'porter/pipeline.py', 'NX2A_GLSLC', [
-("""        for k in ('glslc_capture', 'ue_legacy') + """, """
+("""        for k in ('glslc_capture', 'ue_legacy') + """, """        self.glslc_why = src['glslc_capture'][1] if src['glslc_capture'][0] else ''   # NX2A_GLSLC
+        if self.glslc_why:
+            if not self.tools.get('adb'):
+                raise BuildError(f"{self.app_name} compiles some shaders at run time with its own GLSLC ({self.glslc_why}): the port captures them by booting the game on the Android device, so it needs adb and the device even without installing. {NO_ADB}; then connect the device (wireless debugging) and port again")
+            try: Adb(self.tools['adb'], self.o.device or self.cfg.get('device'), log=say).pick()
+            except (AdbError, KeyError) as e: raise BuildError(f"{self.app_name} compiles some shaders at run time with its own GLSLC ({self.glslc_why}): the port captures them by booting the game on the Android device, so connect it (adb) and port again ({e})") from e
+        for k in ('ue_legacy',) + """),
+("""            if getattr(self, "ue_why", ""): self.device_ue()""", """            if getattr(self, 'glslc_why', ''): self.device_glslc()   # NX2A_GLSLC: the run-time shaders, captured on the device before the split reads them
+            if getattr(self, "ue_why", ""): self.device_ue()"""),
+("""    # ---- Unreal Engine shader code archives decoded with the game's own Oodle on the device""", r"""    GDEV = '/data/local/tmp/nx2a-glslc'
+    def device_glslc(self):
+        # the shaders the game compiles at run time with its own GLSLC: the Android host, built as a program without graphics, boots the game on the connected phone with DM_GLSLC_CAPTURE
+        # (dm/host/hle_glslc.c) and the outputs come back to <version dir>/glslc_capture, where the split reads them. First with the big RomFS files as empty stand-ins of the right size (the capture
+        # happens in the first second of boot), then, if that did not capture everything, with the whole RomFS
+        import shlex, time
+        want = nsp.glslc_wanted(self.g)
+        have = lambda d: (nsp.glslc_done(d / 'glslc_capture') >= want) if want else bool(nsp.glslc_done(d / 'glslc_capture'))
+        todo = [v for v in self.versions if not have(self.dirs[v])]
+        PROG.add(1); PROG.stage('GLSLC capture')
+        if not todo:
+            say('reusing the captured run-time shaders'); PROG.end('reused'); return
+        if todo != [self.pkg_ver]:
+            PROG.end(ok=False)
+            raise BuildError(f"the run-time shader capture runs the packed version {self.pkg_ver}'s code; {', '.join(v for v in todo if v != self.pkg_ver)} needs a capture of its own")
+        d, G, SECS = self.dirs[self.pkg_ver], self.GDEV, 60
+        rom, cap, log = d / 'RomFS', d / 'glslc_capture.partial', self.logs / 'glslc_capture.log'
+        adb = Adb(self.tools['adb'], self.o.device or self.cfg.get('device'), log=say); adb.pick()
+        host = self.aw / 'host-glslc'
+        PROG.set(step='building the host as a tool (no graphics)')
+        nsp.run([PY, DM / 'android/build.py', '--game', self.g.id, '--ndk', self.tools['ndk'], '--out', host, '--exe', '--gfx', 'null', '--release', '--jobs', str(self.o.jobs)],
+                self.logs / 'android_glslc_host.log', env=self.env)
+        big = sorted((p.relative_to(rom).as_posix(), p.stat().st_size) for p in rom.rglob('*') if p.is_file() and p.stat().st_size > (64 << 20))
+        rounds = [False, True] if 0 < len(big) <= 200 else [True]
+        got, tail = set(), ''
+        try:
+            for full in rounds:
+                PROG.set(step='sending the game to the phone' + ('' if full else ' (big files as empty stand-ins)'))
+                adb.shell(f'pkill -f {G}/dmhost; rm -rf {G}/cap {G}/save {G}/temp {G}/mods {G}/dmhost; mkdir -p {G}/mods {G}/RomFS {G}/cap {G}/save {G}/temp', check=False)
+                adb.push_file(host / 'dmhost', f'{G}/dmhost')
+                adb.push_tree(self.patched, f'{G}/mods')
+                adb.push_file(self.g.table('shader_map.tsv'), f'{G}/shader_map.tsv')
+                if full:
+                    if big: adb.shell('; '.join(f'rm -f {shlex.quote(G + "/RomFS/" + r)}' for r, _ in big), check=False)
+                    adb.push_tree(rom, f'{G}/RomFS')
+                else:
+                    adb.push_tree(rom, f'{G}/RomFS', skip=[r for r, _ in big])
+                    adb.shell('; '.join(f'mkdir -p {shlex.quote(os.path.dirname(G + "/RomFS/" + r))}; truncate -s {s} {shlex.quote(G + "/RomFS/" + r)}' for r, s in big))
+                PROG.set(step='booting the game on the phone until it has compiled its shaders')
+                env = f'DM_ROOT={G} DM_ROMFS={G}/RomFS DM_SAVE={G}/save DM_TEMP={G}/temp DM_GLSLC_CAPTURE={G}/cap DM_NVN_SHMAP={G}/shader_map.tsv'
+                adb.shell(f'cd {G} && chmod 755 dmhost && ({env} timeout {SECS} ./dmhost mods > run.log 2>&1 &); sleep 1; echo started')
+                t0, last, same = time.time(), -1, 0
+                while time.time() - t0 < SECS + 10:
+                    time.sleep(2)
+                    f = (adb.shell(f'echo $(ls {G}/cap 2>/dev/null | wc -l) $(pidof dmhost | wc -w)', check=False) or '').split()
+                    n, alive = (int(f[0]), int(f[1])) if len(f) == 2 and all(x.isdigit() for x in f) else (0, 1)
+                    PROG.set(done=n, total=len(want) if want else None, unit='shaders')
+                    same = same + 1 if n == last else 0; last = n
+                    if (want and n >= len(want)) or not alive or (not want and n and same >= 3): time.sleep(2); break
+                adb.shell('pkill -f dmhost', check=False)
+                tail = adb.shell(f'tail -n 40 {G}/run.log', check=False) or ''
+                log.write_text(tail, encoding='utf-8')
+                nsp.rmtree(cap); cap.mkdir(parents=True)
+                adb.run('pull', f'{G}/cap/.', str(cap), check=False)
+                got = nsp.glslc_done(cap)
+                if (got >= want) if want else got: break
+                if not full: say(f'[RED] the capture with stand-in files got {len(got)} shaders{f" of {len(want)}" if want else ""}: trying again with the whole RomFS on the phone')
+        finally:
+            adb.shell(f'pkill -f {G}/dmhost; rm -rf {G}', check=False)
+        if not (got >= want if want else got):
+            PROG.end(ok=False)
+            PROG.say(f'---- the game on the phone, last lines ({log}) ----\n' + tail.rstrip('\n'))
+            raise BuildError(f'captured only {len(got)} run-time shaders' + (f', the profile needs {len(want)}' if want else '') + f' (host output: {log})')
+        nsp.swap_in(cap, d / 'glslc_capture'); PROG.end(f'{len(got)} shaders captured on the device')
+
+    # ---- Unreal Engine shader code archives decoded with the game's own Oodle on the device"""),
+])
+
+# 5b. the null graphics backend does not link as a program: gl_android.c (always compiled) calls two Vulkan present functions that only the Vulkan backend defines
+patch('null graphics link', 'nxnative/dm/android/gfx_null.c', 'NX2A_NULLSTUB', [
+("""int mtl_has_window(void) { return 0; }
+""", """int mtl_has_window(void) { return 0; }
+// NX2A_NULLSTUB: gl_android.c's EGL present path names these; a null-graphics program never presents
+void *vk_image_from_ahb(void *ahb, uint32_t w, uint32_t h) { (void)ahb; (void)w; (void)h; return 0; }
+uint64_t vk_present_vkimg(void *im, double period) { (void)im; (void)period; return 0; }
+"""),
+])
+
+# 5c. a LINKDATA DATA1.bin with no bytes (Three Houses: one of the DLC / patch folders) made the split's mmap fail ("cannot mmap an empty file") and stopped the whole port: skip it, say which
+patch('empty linkdata', 'nxnative/dm/gfx/tools/shader_split.py', 'NX2A_EMPTYDATA', [
+("""    if os.path.basename(path) != 'DATA1.bin' or not os.path.exists(idx): return None
+""", """    if os.path.basename(path) != 'DATA1.bin' or not os.path.exists(idx): return None
+    if os.path.getsize(path) == 0:   # NX2A_EMPTYDATA
+        print(f'shader split: {rel} is empty (a LINKDATA archive without data): skipped', file=sys.stderr); return None
+"""),
+])
+
+# 5d. the survey's instruction census is a report-only step (it feeds survey.md, not the provisional profile) that disassembles every module with Python capstone: minutes to an hour on a phone for a big game
+patch('survey census skipped', 'nxnative/scripts/build_ipa_from_nsp.py', 'NX2A_CENSUS', [
+("""        run([py, repo / 'dm/tools/insn_census.py', m], logs / f'census_{m.name}.log', env=env)
+""", """        (logs / f'census_{m.name}.log').write_text('skipped by the nx2android app: a slow, report-only step (NX2A_CENSUS)\\n')   # NX2A_CENSUS
+"""),
+])
+
+# 5e. stripping the host library only makes it smaller: the Ubuntu strip could not read the library's architecture for Rune Factory (the build then stopped), so a failed strip is no longer an error
+patch('strip optional', 'nxnative/dm/android/build.py', 'NX2A_STRIPOPT', [
+("""if NX2A_ARM_HOST else str(bin_ / ('llvm-strip.exe' if os.name == 'nt' else 'llvm-strip')), '--strip-unneeded', str(out / 'libdmhost.so')], check=True)""",
+ """if NX2A_ARM_HOST else str(bin_ / ('llvm-strip.exe' if os.name == 'nt' else 'llvm-strip')), '--strip-unneeded', str(out / 'libdmhost.so')], check=False)  # NX2A_STRIPOPT"""),
+])
+
+# 5f. this app's own Android keys for an experimental port (profiles/<title id>.android.tsv: env rows and the like), added once to the android.tsv the porter writes; a game upstream has an android.tsv for never gets them
+patch('profile overlays', 'porter/pipeline.py', 'NX2A_OVERLAY', [
+("""        self.use_profile_dir(pdir, first=True)
+        g = game.load(tid)
+        return g, android_profile.AndroidProfile(g)""", """        _nm = next((l.split('\\t', 1)[1].strip() for l in (d / 'game.tsv').read_text(encoding='utf-8').splitlines() if l.startswith('name\\t')), '') if (d / 'game.tsv').is_file() else ''
+        for _ov in (Path('@@DIR@@') / f'{tid.upper()}.android.tsv', Path('@@DIR@@') / (''.join(c for c in _nm.lower() if c.isalnum()) + '.android.tsv')):   # NX2A_OVERLAY: by title id, or by game name (letters and digits only, lower case)
+            if _ov.is_file() and '# nx2android overlay ' + _ov.name not in (d / 'android.tsv').read_text(encoding='utf-8'):
+                with open(d / 'android.tsv', 'a', encoding='utf-8') as _f: _f.write('\\n# nx2android overlay ' + _ov.name + '\\n' + _ov.read_text(encoding='utf-8'))
+        self.use_profile_dir(pdir, first=True)
+        g = game.load(tid)
+        return g, android_profile.AndroidProfile(g)""".replace('@@DIR@@', str(Path(__file__).resolve().parent / 'profiles'))),
+])
+
+# 6. when the on-device host fails, keep its whole output (the grep for two words left nothing to read for exit 139)
+patch('device host log', 'porter/pipeline.py', "tail -n 30 job.log'", [
+("""echo "exit $?"; grep -a -e DM_OODLE_JOB -e RED job.log | tail -5'""", """echo "exit $?"; tail -n 30 job.log'"""),
+])
+
+# 5g. the host cuts a big memory pool into fixed 256 MB chunks and a buffer that crosses a chunk's end gets no GPU buffer (Three Houses' field model of the lead): the chunk size can be set per game (DM_VK_ZC_CHUNK_MB, a multiple of 64; 256 = upstream's)
+patch('zero-copy chunk size', 'nxnative/dm/android/gfx_vk_core.c', 'NX2A_ZCCHUNK', [
+("""#define ZC_CHUNK 0x10000000ull
+""", """static uint64_t zc_chunk_sz(void) {   // NX2A_ZCCHUNK
+    static uint64_t c; if (c) return c;
+    const char *e = getenv("DM_VK_ZC_CHUNK_MB"); long m = e ? atol(e) : 0;
+    c = m >= 64 && m <= 512 && !(m & 63) ? (uint64_t)m << 20 : 0x10000000ull; return c;
+}
+#define ZC_CHUNK zc_chunk_sz()
+"""),
+])
+
+# 5h. a buffer-to-buffer copy whose destination (or source) crosses the end of a zero-copy chunk found no buffer and was dropped ("buffer copy outside the memory pools"): in Three Houses
+# that copy is the lead's field model's vertex data, so the model drew garbage. Any chunk size has the same problem (the game packs its buffers back to back), so the copy is split at the chunk ends
+patch('copy across chunks', 'nxnative/dm/android/gfx_vk_core.c', 'NX2A_COPYSPLIT', [
+("""void mtl_sub_copy(uint64_t src, uint64_t dst, uint64_t n) {
+""", """static void mtl_sub_copy_one(uint64_t src, uint64_t dst, uint64_t n) {
+"""),
+("""void mtl_sub_fill(uint64_t dst, uint64_t n, uint32_t value) {
+""", """void mtl_sub_copy(uint64_t src, uint64_t dst, uint64_t n) {   // NX2A_COPYSPLIT: in pieces that each lie in one chunk of the source's pool and of the destination's
+    for (uint64_t done = 0; done < n;) {
+        uint64_t s = src + done, d = dst + done, m = n - done;
+        vkpool_t *ps = vk_pool_of(s, 1), *pd = vk_pool_of(d, 1);
+        if (ps && s + m > ps->hi) m = ps->hi - s;
+        if (pd && d + m > pd->hi) m = pd->hi - d;
+        mtl_sub_copy_one(s, d, m); done += m;
+    }
+}
+void mtl_sub_fill(uint64_t dst, uint64_t n, uint32_t value) {
+"""),
+])
+
+# 5i. upstream's new shader export (#212) turned every shader whose translator run wrote its SPIR-V but no reflection file into a failure and left it out of the bundle: on Three Houses 323 of 1,380
+# (the lead's field model among the draws that then vanish). Until #212 such a shader was kept with an empty reflection, as every earlier port of the game did, and the game ran. Kept that way again,
+# and the translator's first error lines go to the log (what throws, for a fifth of the game's shaders, is not known yet)
+if (repo / 'nxnative/dm/android/tools/shader_products.py').is_file(): patch('shader without reflection', 'nxnative/dm/android/tools/shader_products.py', 'NX2A_NOREFL', [
+("""    if not reflection.is_file(): raise ValueError(f'{key}: translator omitted reflection')
+""", """    if not reflection.is_file(): return data, {'_missing': True, 'key': key, 'cbufs': [], 'sbufs': [], 'textures': [], 'images': []}   # NX2A_NOREFL: the SPIR-V is kept, with an empty reflection
+"""),
+("""def validate_bindings(bindings, resource):
+""", """def validate_bindings(bindings, resource):
+    if resource.get('_missing'): return   # NX2A_NOREFL
+"""),
+])
+# why a shader gets no reflection (the translator wrote its SPIR-V and then threw): its exception types and messages, and which stages are hit, go to the port log (both porter versions)
+_newer = (repo / 'nxnative/dm/android/tools/shader_products.py').is_file()   # upstream's export with products (#212) reports the translator's errors differently
+if not _newer: patch('shader translator errors in the log', 'nxnative/dm/android/tools/shader_vk.py', 'NX2A_XLERR', [
+("""    entries, fails = [], collections.Counter()
+""", """    entries, fails = [], collections.Counter(); nores = []   # NX2A_XLERR
+"""),
+("""        spv = open(spv_p, 'rb').read(); res = json.load(open(res_p)) if os.path.exists(res_p) else {}
+""", """        spv = open(spv_p, 'rb').read(); res = json.load(open(res_p)) if os.path.exists(res_p) else {}
+        if not os.path.exists(res_p): nores.append(k)
+"""),
+("""    for e, n in errs.most_common(8): print(f'  translator: {n:5d}  {e}')
+""", """    for e, n in errs.most_common(8): print(f'  translator: {n:5d}  {e}')
+    reasons = collections.Counter()
+    for e, n in errs.items(): reasons[re.sub(r'^\\[RED\\] [0-9a-fA-F]+: ', '', e)] += n
+    for e, n in reasons.most_common(6): print(f'[RED] translator: {n} x {e}', flush=True)
+    if nores: print(f'[RED] translator: {len(nores)} shaders without reflection, by stage {dict(collections.Counter(stages[k] for k in nores))}, e.g. {" ".join(nores[:3])}', flush=True)
+"""),
+])
+if _newer: patch('shader translator errors in the log (newer)', 'porter/pipeline.py', 'NX2A_XLERR3', [
+("""            elif s.startswith('[RED] '): say(s)
+""", """            elif s.startswith('  translator:'): say(s.strip()[:300])   # NX2A_XLERR3
+            elif s.startswith('[RED] '): say(s)
+"""),
+])
+if not _newer: patch('shader translator lines in the log', 'porter/pipeline.py', 'NX2A_XLERR2', [
+("""            elif s.startswith('[RED] this Python has no zstd'): say(s)""", """            elif s.startswith('[RED] translator:'): say(s)   # NX2A_XLERR2
+            elif s.startswith('[RED] this Python has no zstd'): say(s)"""),
+])
+
+# 5j. clang / lld crash now and then inside the phone's Ubuntu (ld.lld "Segmentation fault" in realloc while linking the adrenotools libraries, Three Houses): the same command is run again, up to three times
+patch('retry crashed tools', 'nxnative/dm/android/build.py', 'NX2A_RETRY', [
+("""import argparse, concurrent.futures as cf, os, re, subprocess, sys
+""", """import argparse, concurrent.futures as cf, os, re, subprocess, sys
+_real_run = subprocess.run   # NX2A_RETRY
+def _retry_run(*a, **k):
+    for _ in range(3):
+        r = _real_run(*a, **k)
+        err = getattr(r, 'stderr', None) or ''
+        if r.returncode and (r.returncode < 0 or 'Segmentation fault' in err or 'PLEASE submit a bug report' in err): print('a build tool crashed: running it again', file=sys.stderr); continue
+        break
+    return r
+subprocess.run = _retry_run
+"""),
+])
+
+# 7. PC Keyboard & Mouse Full Control (Relative Mouse 360 Camera, WASD, Clicks, Block Touch Overlay)
+def _inject_pc_kbm():
+    global failed
+    bfile = repo / 'nxnative/dm/android/build.py'
+    try:
+        bs = bfile.read_text()
+    except OSError as e:
+        print(f'pc kbm full control: FAILED ({e})'); failed += 1; return
+    if 'NX2A_PC_KBM' in bs:
+        print('pc kbm full control: already'); return
+
+    hook_code = r'''
+    # NX2A_PC_KBM: Inject PC Keyboard + Mouse SDL3 interceptor into libdmhost.so
+    _kbm_c = Path(a.out if a.out else DM / 'android/out') / 'pc_kbm_hook.c'
+    _kbm_c.parent.mkdir(parents=True, exist_ok=True)
+    _kbm_c.write_text(r"""
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+#include <math.h>
+
+typedef uint32_t SDL_EventType;
+typedef struct SDL_Window SDL_Window;
+typedef struct SDL_Gamepad SDL_Gamepad;
+
+enum {
+    SDL_EVENT_KEY_DOWN = 0x300,
+    SDL_EVENT_KEY_UP = 0x301,
+    SDL_EVENT_MOUSE_MOTION = 0x400,
+    SDL_EVENT_MOUSE_BUTTON_DOWN = 0x401,
+    SDL_EVENT_MOUSE_BUTTON_UP = 0x402,
+    SDL_EVENT_MOUSE_WHEEL = 0x403,
+    SDL_EVENT_FINGER_DOWN = 0x700,
+    SDL_EVENT_FINGER_UP = 0x701,
+    SDL_EVENT_FINGER_MOTION = 0x702
+};
+
+enum {
+    SC_A = 4, SC_C = 6, SC_D = 7, SC_E = 8, SC_F = 9, SC_G = 10,
+    SC_M = 16, SC_Q = 20, SC_R = 21, SC_S = 22, SC_V = 25, SC_W = 26,
+    SC_X = 27, SC_Z = 29, SC_1 = 30, SC_2 = 31, SC_3 = 32, SC_4 = 33,
+    SC_ESC = 41, SC_TAB = 43, SC_SPACE = 44, SC_GRAVE = 53,
+    SC_F1 = 58, SC_LCTRL = 224, SC_LSHIFT = 225, SC_LALT = 226
+};
+
+enum {
+    GP_BTN_SOUTH = 0, GP_BTN_EAST = 1, GP_BTN_WEST = 2, GP_BTN_NORTH = 3,
+    GP_BTN_BACK = 4, GP_BTN_START = 6, GP_BTN_LSTICK = 7, GP_BTN_RSTICK = 8,
+    GP_BTN_LSHOULDER = 9, GP_BTN_RSHOULDER = 10,
+    GP_BTN_DPAD_UP = 11, GP_BTN_DPAD_DOWN = 12, GP_BTN_DPAD_LEFT = 13, GP_BTN_DPAD_RIGHT = 14
+};
+
+enum {
+    GP_AXIS_LEFTX = 0, GP_AXIS_LEFTY = 1,
+    GP_AXIS_RIGHTX = 2, GP_AXIS_RIGHTY = 3,
+    GP_AXIS_TRIGGER_LEFT = 4, GP_AXIS_TRIGGER_RIGHT = 5
+};
+
+typedef struct {
+    uint32_t type;
+    uint32_t reserved;
+    uint64_t timestamp;
+    uint8_t data[112];
+} SDL_Event_Raw;
+
+static bool pc_mode_active = true;
+static bool cursor_locked = false;
+static bool key_state[512];
+static bool mouse_btn[8];
+static float cam_dx = 0.0f, cam_dy = 0.0f;
+static float mouse_sens = 2600.0f;
+
+static SDL_Window* (*real_GetKeyboardFocus)(void) = NULL;
+static bool (*real_SetWindowRelativeMouseMode)(SDL_Window*, bool) = NULL;
+static bool (*real_HideCursor)(void) = NULL;
+static bool (*real_PollEvent)(SDL_Event_Raw*) = NULL;
+static int16_t (*real_GetGamepadAxis)(SDL_Gamepad*, int) = NULL;
+static bool (*real_GetGamepadButton)(SDL_Gamepad*, int) = NULL;
+
+static void init_syms(void) {
+    static bool done = false;
+    if (done) return;
+    done = true;
+    real_GetKeyboardFocus = dlsym(RTLD_NEXT, "SDL_GetKeyboardFocus");
+    real_SetWindowRelativeMouseMode = dlsym(RTLD_NEXT, "SDL_SetWindowRelativeMouseMode");
+    real_HideCursor = dlsym(RTLD_NEXT, "SDL_HideCursor");
+    real_PollEvent = dlsym(RTLD_NEXT, "SDL_PollEvent");
+    real_GetGamepadAxis = dlsym(RTLD_NEXT, "SDL_GetGamepadAxis");
+    real_GetGamepadButton = dlsym(RTLD_NEXT, "SDL_GetGamepadButton");
+}
+
+static void set_lock(bool lock) {
+    init_syms();
+    cursor_locked = lock;
+    if (real_GetKeyboardFocus && real_SetWindowRelativeMouseMode) {
+        SDL_Window *w = real_GetKeyboardFocus();
+        if (w) real_SetWindowRelativeMouseMode(w, lock);
+    }
+    if (lock && real_HideCursor) real_HideCursor();
+}
+
+bool SDL_PollEvent(SDL_Event_Raw *ev) {
+    init_syms();
+    if (!real_PollEvent) return false;
+    while (real_PollEvent(ev)) {
+        if (ev->type == SDL_EVENT_KEY_DOWN || ev->type == SDL_EVENT_KEY_UP) {
+            bool down = (ev->type == SDL_EVENT_KEY_DOWN);
+            uint32_t scancode = *(uint32_t*)(ev->data + 8);
+            if (scancode < 512) key_state[scancode] = down;
+
+            if (down && (scancode == SC_F1 || scancode == SC_GRAVE)) {
+                set_lock(!cursor_locked);
+                continue;
+            }
+            if (down && !cursor_locked && (scancode == SC_W || scancode == SC_A || scancode == SC_S || scancode == SC_D)) {
+                set_lock(true);
+            }
+            if (pc_mode_active) continue;
+        }
+        else if (ev->type == SDL_EVENT_MOUSE_MOTION) {
+            if (!cursor_locked) set_lock(true);
+            float xrel = *(float*)(ev->data + 24);
+            float yrel = *(float*)(ev->data + 28);
+            cam_dx += xrel * mouse_sens;
+            cam_dy += yrel * mouse_sens;
+            if (pc_mode_active) continue;
+        }
+        else if (ev->type == SDL_EVENT_MOUSE_BUTTON_DOWN || ev->type == SDL_EVENT_MOUSE_BUTTON_UP) {
+            bool down = (ev->type == SDL_EVENT_MOUSE_BUTTON_DOWN);
+            uint8_t btn = *(uint8_t*)(ev->data + 12);
+            if (btn < 8) mouse_btn[btn] = down;
+            if (down && !cursor_locked) set_lock(true);
+            if (pc_mode_active) continue;
+        }
+        else if (pc_mode_active && (ev->type == SDL_EVENT_FINGER_DOWN || ev->type == SDL_EVENT_FINGER_UP || ev->type == SDL_EVENT_FINGER_MOTION)) {
+            continue;
+        }
+        return true;
+    }
+    return false;
+}
+
+int16_t SDL_GetGamepadAxis(SDL_Gamepad *gp, int axis) {
+    init_syms();
+    int32_t val = real_GetGamepadAxis ? real_GetGamepadAxis(gp, axis) : 0;
+    if (!pc_mode_active) return (int16_t)val;
+
+    if (axis == GP_AXIS_LEFTX) {
+        if (key_state[SC_A]) val -= 32767;
+        if (key_state[SC_D]) val += 32767;
+    } else if (axis == GP_AXIS_LEFTY) {
+        if (key_state[SC_W]) val -= 32767;
+        if (key_state[SC_S]) val += 32767;
+    } else if (axis == GP_AXIS_RIGHTX) {
+        val += (int32_t)cam_dx;
+        cam_dx *= 0.20f;
+        if (fabsf(cam_dx) < 40.0f) cam_dx = 0.0f;
+    } else if (axis == GP_AXIS_RIGHTY) {
+        val += (int32_t)cam_dy;
+        cam_dy *= 0.20f;
+        if (fabsf(cam_dy) < 40.0f) cam_dy = 0.0f;
+    } else if (axis == GP_AXIS_TRIGGER_RIGHT) {
+        if (mouse_btn[1]) val = 32767;
+    } else if (axis == GP_AXIS_TRIGGER_LEFT) {
+        if (mouse_btn[3]) val = 32767;
+    }
+
+    if (val > 32767) val = 32767;
+    if (val < -32768) val = -32768;
+    return (int16_t)val;
+}
+
+bool SDL_GetGamepadButton(SDL_Gamepad *gp, int button) {
+    init_syms();
+    bool pressed = real_GetGamepadButton ? real_GetGamepadButton(gp, button) : false;
+    if (!pc_mode_active) return pressed;
+
+    switch (button) {
+        case GP_BTN_SOUTH:     return pressed || key_state[SC_SPACE];
+        case GP_BTN_EAST:      return pressed || key_state[SC_E] || key_state[SC_F];
+        case GP_BTN_WEST:      return pressed || key_state[SC_R];
+        case GP_BTN_NORTH:     return pressed || key_state[SC_Q];
+        case GP_BTN_LSHOULDER: return pressed || key_state[SC_LSHIFT];
+        case GP_BTN_RSHOULDER: return pressed || mouse_btn[2] || key_state[SC_G];
+        case GP_BTN_LSTICK:    return pressed || key_state[SC_LCTRL] || key_state[SC_C];
+        case GP_BTN_RSTICK:    return pressed || key_state[SC_V];
+        case GP_BTN_START:     return pressed || key_state[SC_ESC];
+        case GP_BTN_BACK:      return pressed || key_state[SC_TAB] || key_state[SC_M];
+        case GP_BTN_DPAD_UP:   return pressed || key_state[SC_1];
+        case GP_BTN_DPAD_DOWN: return pressed || key_state[SC_2];
+        case GP_BTN_DPAD_LEFT: return pressed || key_state[SC_3];
+        case GP_BTN_DPAD_RIGHT:return pressed || key_state[SC_4];
+        default:               return pressed;
+    }
+}
+""")
+'''
+    import re as _re
+    m = _re.search(r"^( +)([a-zA-Z_]\w*\s*=\s*.*?(?:glob\(['\"]\*\.c['\"]\)|\.c['\"]))", bs, _re.M)
+    if not m:
+        print('pc kbm full control: FAILED (cannot locate C sources in build.py)'); failed += 1; return
+    indent, line = m.group(1), m.group(2)
+    var_name = line.split('=')[0].strip()
+    indented_hook = '\n'.join((indent + l if l.strip() else '') for l in hook_code.strip('\n').splitlines())
+    replacement = f"{indented_hook}\n{indent}{line}\n{indent}{var_name}.append(_kbm_c)"
+    bs = bs.replace(m.group(0), replacement, 1)
+    bfile.write_text(bs)
+    print('pc kbm full control: ok')
+
+_inject_pc_kbm()
+
+sys.exit(1 if failed else 0)
